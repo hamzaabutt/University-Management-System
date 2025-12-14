@@ -10,7 +10,7 @@ public class DatabaseConnection {
 
     private static final String DB_URL = "jdbc:mysql://localhost:3306/cse";
     private static final String DB_USER = "root";
-    private static final String DB_PASSWORD = "Sp4rtan!Nova@2k6$";
+    private static final String DB_PASSWORD = "your SQL password";
 
     private DatabaseConnection() {
         try {
