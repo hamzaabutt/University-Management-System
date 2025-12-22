@@ -703,3 +703,424 @@ END$$
 DELIMITER ;
 
 
+--triggers for fee 'Status' update after due date
+DELIMITER $$
+CREATE TRIGGER trg_update_fee_status_due
+BEFORE UPDATE ON fees
+FOR EACH ROW
+BEGIN
+    IF NEW.DueDate < CURDATE() AND NEW.Status <> 'Paid' THEN
+        SET NEW.Status = 'Overdue';
+    END IF;
+END$$
+DELIMITER ;
+
+--prevent grade entry before course ends
+DELIMITER $$
+CREATE TRIGGER trg_validate_grade_entry_date
+BEFORE INSERT ON grades
+FOR EACH ROW
+BEGIN
+    DECLARE course_end_date DATE;
+    
+    SELECT MAX(AttendanceDate) INTO course_end_date
+    FROM attendance
+    WHERE CourseID = NEW.CourseID
+    AND Semester = NEW.Semester;
+    
+    IF course_end_date IS NOT NULL AND course_end_date > CURDATE() THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Cannot enter grades before course completion.';
+    END IF;
+END$$
+DELIMITER ;
+
+--to maintain capacity constraint in each section
+DELIMITER $$
+CREATE TRIGGER trg_check_section_capacity
+BEFORE INSERT ON student_personal_data
+FOR EACH ROW
+BEGIN
+    DECLARE current_count INT;
+    DECLARE max_capacity INT;
+    
+    -- FIXED: Join properly with section table
+    SELECT COUNT(s2.StdID), s.capacity
+    INTO current_count, max_capacity
+    FROM section s
+    LEFT JOIN student_personal_data s2 
+      ON s.SecCode = s2.SecCode 
+     AND s.BatchYear = s2.BatchYear
+    WHERE s.SecCode = NEW.SecCode
+      AND s.BatchYear = NEW.BatchYear;
+    
+    IF current_count >= max_capacity THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Section has reached maximum capacity.';
+    END IF;
+END$$
+DELIMITER ;
+
+
+DELIMITER $$
+CREATE PROCEDURE sp_CompleteStudentEnrollment(
+    IN p_StdID INT,
+    IN p_OfferingID INT,
+    OUT p_Result VARCHAR(200)
+)
+BEGIN
+    DECLARE v_prereq_met BOOLEAN DEFAULT TRUE;
+    DECLARE v_section_full BOOLEAN DEFAULT FALSE;
+    DECLARE v_course_exists BOOLEAN DEFAULT TRUE;
+    DECLARE v_student_exists BOOLEAN DEFAULT TRUE;
+    DECLARE v_max_students INT;
+    DECLARE v_current_students INT;
+    DECLARE v_prereq_count INT;
+    
+    START TRANSACTION;
+    
+    -- Check if student exists
+    IF NOT EXISTS (SELECT 1 FROM student_personal_data WHERE StdID = p_StdID) THEN
+        SET p_Result = 'Student does not exist';
+        ROLLBACK;
+        LEAVE sp_CompleteStudentEnrollment;
+    END IF;
+    
+    -- Check if course offering exists
+    IF NOT EXISTS (SELECT 1 FROM course_offering WHERE OfferingID = p_OfferingID) THEN
+        SET p_Result = 'Course offering does not exist';
+        ROLLBACK;
+        LEAVE sp_CompleteStudentEnrollment;
+    END IF;
+    
+    -- Check prerequisites
+    SELECT COUNT(*) INTO v_prereq_count
+    FROM course_prerequisite cp
+    WHERE cp.courseID = (
+        SELECT CourseID FROM course_offering WHERE OfferingID = p_OfferingID
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM grades g
+        WHERE g.StdID = p_StdID
+        AND g.CourseID = cp.prereqID
+        AND g.Status = 'Pass'
+    );
+    
+    IF v_prereq_count > 0 THEN
+        SET p_Result = 'Prerequisites not met';
+        ROLLBACK;
+        LEAVE sp_CompleteStudentEnrollment;
+    END IF;
+    
+    -- Check section capacity
+    SELECT MaxStudents, CurrentStudents 
+    INTO v_max_students, v_current_students
+    FROM course_offering 
+    WHERE OfferingID = p_OfferingID;
+    
+    IF v_current_students >= v_max_students THEN
+        SET p_Result = 'Section is full';
+        ROLLBACK;
+        LEAVE sp_CompleteStudentEnrollment;
+    END IF;
+    
+    -- Perform enrollment
+    INSERT INTO enrollment (StdID, CourseID, Semester, BatchYear, SecCode, EnrollmentDate, Status)
+    SELECT p_StdID, co.CourseID, co.Semester, co.BatchYear, co.SecCode, CURDATE(), 'Enrolled'
+    FROM course_offering co
+    WHERE co.OfferingID = p_OfferingID;
+    
+    SET p_Result = 'Enrollment successful';
+    COMMIT;
+    
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE PROCEDURE sp_GenerateStudentReport(
+    IN p_StdID INT
+)
+BEGIN
+    -- Student personal info
+    SELECT 
+        spd.StdID,
+        CONCAT(spd.FirstName, ' ', spd.LastName) AS StudentName,
+        spd.Email,
+        d.DeptName,
+        spd.BatchYear,
+        s.Section_Name
+    FROM student_personal_data spd
+    JOIN department d ON spd.DeptID = d.DeptID
+    JOIN section s ON spd.SecCode = s.SecCode
+    WHERE spd.StdID = p_StdID;
+    
+    -- Current enrollments
+    SELECT 
+        c.courseCode,
+        c.courseName,
+        e.Semester,
+        e.EnrollmentDate,
+        e.Status
+    FROM enrollment e
+    JOIN course c ON e.CourseID = c.courseID
+    WHERE e.StdID = p_StdID
+    AND e.Status = 'Enrolled';
+    
+    -- Academic performance summary
+    SELECT 
+        Semester,
+        COUNT(*) AS CoursesTaken,
+        SUM(Credits) AS TotalCredits,
+        ROUND(SUM(GradePoint * Credits) / SUM(Credits), 2) AS GPA,
+        SUM(CASE WHEN Status = 'Pass' THEN 1 ELSE 0 END) AS Passed,
+        SUM(CASE WHEN Status = 'Fail' THEN 1 ELSE 0 END) AS Failed
+    FROM grades
+    WHERE StdID = p_StdID
+    GROUP BY Semester
+    ORDER BY Semester DESC;
+    
+    -- Fee status
+    SELECT 
+        feeType,
+        SUM(amount) AS TotalAmount,
+        SUM(PaidAmount) AS PaidAmount,
+        SUM(amount - PaidAmount) AS DueAmount,
+        COUNT(CASE WHEN Status = 'Pending' THEN 1 END) AS Pending,
+        COUNT(CASE WHEN Status = 'Overdue' THEN 1 END) AS Overdue
+    FROM fees
+    WHERE StdID = p_StdID
+    GROUP BY feeType;
+    
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE PROCEDURE sp_GenerateStudentReport(
+    IN p_StdID INT
+)
+BEGIN
+    -- Student personal info
+    SELECT 
+        spd.StdID,
+        CONCAT(spd.FirstName, ' ', spd.LastName) AS StudentName,
+        spd.Email,
+        d.DeptName,
+        spd.BatchYear,
+        s.Section_Name
+    FROM student_personal_data spd
+    JOIN department d ON spd.DeptID = d.DeptID
+    JOIN section s ON spd.SecCode = s.SecCode
+    WHERE spd.StdID = p_StdID;
+    
+    -- Current enrollments
+    SELECT 
+        c.courseCode,
+        c.courseName,
+        e.Semester,
+        e.EnrollmentDate,
+        e.Status
+    FROM enrollment e
+    JOIN course c ON e.CourseID = c.courseID
+    WHERE e.StdID = p_StdID
+    AND e.Status = 'Enrolled';
+    
+    -- Academic performance summary
+    SELECT 
+        Semester,
+        COUNT(*) AS CoursesTaken,
+        SUM(Credits) AS TotalCredits,
+        ROUND(SUM(GradePoint * Credits) / SUM(Credits), 2) AS GPA,
+        SUM(CASE WHEN Status = 'Pass' THEN 1 ELSE 0 END) AS Passed,
+        SUM(CASE WHEN Status = 'Fail' THEN 1 ELSE 0 END) AS Failed
+    FROM grades
+    WHERE StdID = p_StdID
+    GROUP BY Semester
+    ORDER BY Semester DESC;
+    
+    -- Fee status
+    SELECT 
+        feeType,
+        SUM(amount) AS TotalAmount,
+        SUM(PaidAmount) AS PaidAmount,
+        SUM(amount - PaidAmount) AS DueAmount,
+        COUNT(CASE WHEN Status = 'Pending' THEN 1 END) AS Pending,
+        COUNT(CASE WHEN Status = 'Overdue' THEN 1 END) AS Overdue
+    FROM fees
+    WHERE StdID = p_StdID
+    GROUP BY feeType;
+    
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE PROCEDURE sp_BatchProcessAttendance(
+    IN p_CourseID INT,
+    IN p_Semester VARCHAR(20),
+    IN p_AttendanceDate DATE,
+    IN p_Status ENUM('Present','Absent','Leave')
+)
+BEGIN
+    DECLARE v_done INT DEFAULT 0;
+    DECLARE v_stdID INT;
+    DECLARE cur_students CURSOR FOR 
+        SELECT StdID 
+        FROM enrollment 
+        WHERE CourseID = p_CourseID 
+        AND Semester = p_Semester
+        AND Status = 'Enrolled';
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = 1;
+    
+    START TRANSACTION;
+    
+    OPEN cur_students;
+    
+    read_loop: LOOP
+        FETCH cur_students INTO v_stdID;
+        IF v_done THEN
+            LEAVE read_loop;
+        END IF;
+        
+        INSERT INTO attendance (StdID, CourseID, Semester, AttendanceDate, Status)
+        VALUES (v_stdID, p_CourseID, p_Semester, p_AttendanceDate, p_Status)
+        ON DUPLICATE KEY UPDATE Status = p_Status;
+        
+    END LOOP;
+    
+    CLOSE cur_students;
+    
+    COMMIT;
+    
+    SELECT 'Batch attendance processed successfully' AS Result;
+    
+END$$
+DELIMITER ;
+
+
+DELIMITER $$
+CREATE PROCEDURE sp_TransferStudentSection(
+    IN p_StdID INT,
+    IN p_FromSection CHAR(1),
+    IN p_ToSection CHAR(1),
+    IN p_BatchYear YEAR,
+    OUT p_Result VARCHAR(200)
+)
+BEGIN
+    DECLARE v_from_capacity INT;
+    DECLARE v_to_capacity INT;
+    DECLARE v_from_count INT;
+    DECLARE v_to_count INT;
+    
+    START TRANSACTION;
+    
+    -- Get section capacities
+    SELECT capacity INTO v_from_capacity
+    FROM section WHERE SecCode = p_FromSection;
+    
+    SELECT capacity INTO v_to_capacity
+    FROM section WHERE SecCode = p_ToSection;
+    
+    -- Get current student counts
+    SELECT COUNT(*) INTO v_from_count
+    FROM student_personal_data
+    WHERE SecCode = p_FromSection AND BatchYear = p_BatchYear;
+    
+    SELECT COUNT(*) INTO v_to_count
+    FROM student_personal_data
+    WHERE SecCode = p_ToSection AND BatchYear = p_BatchYear;
+    
+    -- Check if target section has capacity
+    IF v_to_count >= v_to_capacity THEN
+        SET p_Result = 'Target section is full';
+        ROLLBACK;
+        LEAVE sp_TransferStudentSection;
+    END IF;
+    
+    -- Update student section
+    UPDATE student_personal_data
+    SET SecCode = p_ToSection
+    WHERE StdID = p_StdID
+    AND SecCode = p_FromSection
+    AND BatchYear = p_BatchYear;
+    
+    -- Update all enrollments to new section
+    UPDATE enrollment
+    SET SecCode = p_ToSection
+    WHERE StdID = p_StdID
+    AND BatchYear = p_BatchYear
+    AND Status = 'Enrolled';
+    
+    SET p_Result = 'Transfer completed successfully';
+    COMMIT;
+    
+END$$
+DELIMITER ;
+
+DELIMITER $$
+CREATE PROCEDURE sp_CourseRegistrationWithFees(
+    IN p_StdID INT,
+    IN p_CourseIDs VARCHAR(255),  -- Comma separated course IDs
+    IN p_Semester VARCHAR(20),
+    OUT p_TotalFee DECIMAL(10,2),
+    OUT p_Result VARCHAR(200)
+)
+BEGIN
+    DECLARE v_course_count INT;
+    DECLARE v_total_credits INT DEFAULT 0;
+    DECLARE v_fee_per_credit DECIMAL(10,2) DEFAULT 5000; -- Example fee per credit
+    DECLARE v_i INT DEFAULT 1;
+    DECLARE v_course_id INT;
+    
+    START TRANSACTION;
+    
+    -- Parse course IDs
+    SET v_course_count = LENGTH(p_CourseIDs) - LENGTH(REPLACE(p_CourseIDs, ',', '')) + 1;
+    
+    WHILE v_i <= v_course_count DO
+        SET v_course_id = CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(p_CourseIDs, ',', v_i), ',', -1) AS UNSIGNED);
+        
+        -- Check if course exists
+        IF NOT EXISTS (SELECT 1 FROM course WHERE courseID = v_course_id) THEN
+            SET p_Result = CONCAT('Course ID ', v_course_id, ' does not exist');
+            ROLLBACK;
+            LEAVE sp_CourseRegistrationWithFees;
+        END IF;
+        
+        -- Check prerequisites
+        IF EXISTS (
+            SELECT 1 FROM course_prerequisite cp
+            WHERE cp.courseID = v_course_id
+            AND NOT EXISTS (
+                SELECT 1 FROM grades g
+                WHERE g.StdID = p_StdID
+                AND g.CourseID = cp.prereqID
+                AND g.Status = 'Pass'
+            )
+        ) THEN
+            SET p_Result = CONCAT('Prerequisites not met for course ID ', v_course_id);
+            ROLLBACK;
+            LEAVE sp_CourseRegistrationWithFees;
+        END IF;
+        
+        -- Add credits to total
+        SELECT Credits INTO @course_credits FROM course WHERE courseID = v_course_id;
+        SET v_total_credits = v_total_credits + @course_credits;
+        
+        SET v_i = v_i + 1;
+    END WHILE;
+    
+    -- Calculate total fee
+    SET p_TotalFee = v_total_credits * v_fee_per_credit;
+    
+    -- Create fee record
+    INSERT INTO fees (StdID, feeType, amount, DueDate, PaidAmount, Status)
+    VALUES (p_StdID, 'Tuition', p_TotalFee, 
+            DATE_ADD(CURDATE(), INTERVAL 30 DAY), 
+            0, 'Pending');
+    
+    SET p_Result = CONCAT('Registration successful. Total fee: ', p_TotalFee);
+    
+    COMMIT;
+    
+END$$
+DELIMITER ;
+

@@ -1,16 +1,21 @@
 package ui;
 
 import dao.*;
+import models.*;
+import utils.SessionManager;
+import ui.LoginFrame;
+
 import java.awt.*;
 import java.awt.event.*;
+import java.math.BigDecimal;
+import java.sql.*;
 import java.time.LocalDate;
 import java.time.format.TextStyle;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import javax.swing.*;
-import models.*;
-import utils.SessionManager;
+import javax.swing.table.*;
 
 /**
  * Student Dashboard
@@ -185,8 +190,102 @@ public class StudentDashboard extends JFrame {
 
     private void loadDashboardData() {
         JPanel dashboardPanel = new JPanel();
+    dashboardPanel.setLayout(new BoxLayout(dashboardPanel, BoxLayout.Y_AXIS));
+    dashboardPanel.setBackground(Color.WHITE);
+
+    // Add Registration Section
+    JPanel registerPanel = new JPanel();
+    registerPanel.setLayout(new FlowLayout(FlowLayout.LEFT, 10, 10));
+    registerPanel.setBackground(Color.WHITE);
+
+    JLabel registerLabel = new JLabel("Course Registration:");
+    JTextField courseIdsField = new JTextField(15);
+    courseIdsField.setToolTipText("Enter course IDs separated by commas (e.g., 3001,3002,3003)");
+    
+    JTextField semesterField = new JTextField(10);
+    semesterField.setToolTipText("Enter semester (e.g., Fall 2024)");
+    
+    JButton registerButton = new JButton("Register & Calculate Fee");
+
+    registerButton.addActionListener(e -> {
+        try {
+            int stdId = SessionManager.getInstance().getUserId();
+            String courseIds = courseIdsField.getText().trim();
+            String semester = semesterField.getText().trim();
+            
+            if (courseIds.isEmpty() || semester.isEmpty()) {
+                JOptionPane.showMessageDialog(this, 
+                    "Please enter course IDs and semester.", 
+                    "Input Error", 
+                    JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+            
+            // Use FeeDAO's methods
+            FeeDAO feeDAO = new FeeDAO();
+            
+            // First show fee estimate
+            Map<String, Object> estimate = feeDAO.calculateEstimatedFee(stdId, courseIds);
+            
+            if ((boolean) estimate.get("success")) {
+                BigDecimal estimatedFee = (BigDecimal) estimate.get("estimatedFee");
+                
+                int confirm = JOptionPane.showConfirmDialog(this,
+                    "Estimated Fee: $" + estimatedFee + 
+                    "\nTotal Credits: " + estimate.get("totalCredits") +
+                    "\n\nProceed with registration?",
+                    "Fee Estimate",
+                    JOptionPane.YES_NO_OPTION);
+                
+                if (confirm == JOptionPane.YES_OPTION) {
+                    // Process registration
+                    Object[] result = feeDAO.registerCoursesWithFee(stdId, courseIds, semester);
+                    
+                    BigDecimal totalFee = (BigDecimal) result[0];
+                    String message = (String) result[1];
+                    
+                    if (message.contains("successful")) {
+                        JOptionPane.showMessageDialog(this,
+                            message + "\nTotal Fee: $" + totalFee,
+                            "Registration Successful",
+                            JOptionPane.INFORMATION_MESSAGE);
+                    } else {
+                        JOptionPane.showMessageDialog(this,
+                            message,
+                            "Registration Failed",
+                            JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            } else {
+                JOptionPane.showMessageDialog(this,
+                    "Error calculating fee: " + estimate.get("error"),
+                    "Calculation Error",
+                    JOptionPane.ERROR_MESSAGE);
+            }
+            
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this,
+                "Registration error: " + ex.getMessage(),
+                "Error",
+                JOptionPane.ERROR_MESSAGE);
+            ex.printStackTrace();
+        }
+    });
+
+    registerPanel.add(registerLabel);
+    registerPanel.add(new JLabel("Course IDs:"));
+    registerPanel.add(courseIdsField);
+    registerPanel.add(new JLabel("Semester:"));
+    registerPanel.add(semesterField);
+    registerPanel.add(registerButton);
+
+    dashboardPanel.add(Box.createRigidArea(new Dimension(0, 20)));
+    dashboardPanel.add(registerPanel);
+    dashboardPanel.add(Box.createRigidArea(new Dimension(0, 20)));
+
         dashboardPanel.setLayout(new BoxLayout(dashboardPanel, BoxLayout.Y_AXIS));
         dashboardPanel.setBackground(Color.WHITE);
+        
 
         // Title
         JLabel titleLabel = new JLabel("Dashboard Overview");
@@ -202,6 +301,7 @@ public class StudentDashboard extends JFrame {
         JPanel statsPanel = new JPanel(new GridLayout(1, 3, 15, 0));
         statsPanel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 100));
         statsPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        
 
         // Overall Attendance
         double attendancePercentage = attendanceDAO.getOverallAttendancePercentage(stdId);
@@ -568,67 +668,88 @@ public class StudentDashboard extends JFrame {
 
         return card;
     }
+private void loadFeeInvoicesPanel() {
+    JPanel feePanel = new JPanel(new BorderLayout());
+    feePanel.setBackground(Color.WHITE);
 
-    private void loadFeeInvoicesPanel() {
-        JPanel feePanel = new JPanel(new BorderLayout());
-        feePanel.setBackground(Color.WHITE);
+    JLabel titleLabel = new JLabel("Fee Invoices");
+    titleLabel.setFont(new Font("Arial", Font.BOLD, 24));
+    titleLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 20, 0));
+    feePanel.add(titleLabel, BorderLayout.NORTH);
 
-        JLabel titleLabel = new JLabel("Fee Invoices");
-        titleLabel.setFont(new Font("Arial", Font.BOLD, 24));
-        titleLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 20, 0));
-        feePanel.add(titleLabel, BorderLayout.NORTH);
+    int stdId = SessionManager.getInstance().getUserId();
+    List<Fee> fees = feeDAO.getFeesByStudent(stdId);
 
-        int stdId = SessionManager.getInstance().getUserId();
-        List<Fee> fees = feeDAO.getFeesByStudent(stdId);
+    String[] columnNames = { "Fee ID", "Fee Type", "Amount", "Paid Amount", "Due Date", "Payment Date", "Status",
+            "Action" };
+    Object[][] data = new Object[fees.size()][8];
 
-        String[] columnNames = { "Fee ID", "Fee Type", "Amount", "Paid Amount", "Due Date", "Payment Date", "Status",
-                "Action" };
-        Object[][] data = new Object[fees.size()][8];
-
-        for (int i = 0; i < fees.size(); i++) {
-            Fee fee = fees.get(i);
-            data[i][0] = fee.getFeeId();
-            data[i][1] = fee.getFeeType();
-            data[i][2] = fee.getAmount();
-            data[i][3] = fee.getPaidAmount();
-            data[i][4] = fee.getDueDate();
-            data[i][5] = fee.getPaymentDate() != null ? fee.getPaymentDate() : "N/A";
-            data[i][6] = fee.getStatus();
-            data[i][7] = "Pay";
-        }
-
-        JTable table = new JTable(data, columnNames);
-        table.setFont(new Font("Arial", Font.PLAIN, 13));
-        table.setRowHeight(30);
-        table.getTableHeader().setFont(new Font("Arial", Font.BOLD, 13));
-        // Center align table headers
-        ((javax.swing.table.DefaultTableCellRenderer) table.getTableHeader().getDefaultRenderer())
-                .setHorizontalAlignment(SwingConstants.CENTER);
-
-        // Center align table data
-        javax.swing.table.DefaultTableCellRenderer centerRenderer = new javax.swing.table.DefaultTableCellRenderer();
-        centerRenderer.setHorizontalAlignment(SwingConstants.CENTER);
-        for (int i = 0; i < table.getColumnCount(); i++) {
-            table.getColumnModel().getColumn(i).setCellRenderer(centerRenderer);
-        }
-
-        // Add button click handler for Pay button
-        table.addMouseListener(new MouseAdapter() {
-            public void mouseClicked(MouseEvent e) {
-                int row = table.rowAtPoint(e.getPoint());
-                int col = table.columnAtPoint(e.getPoint());
-
-                if (col == 7 && row >= 0) { // Pay button column
-                    handleFeePayment(fees.get(row));
-                }
-            }
-        });
-
-        JScrollPane scrollPane = new JScrollPane(table);
-        feePanel.add(scrollPane, BorderLayout.CENTER);
-
-        contentPanel.add(feePanel);
+    for (int i = 0; i < fees.size(); i++) {
+        Fee fee = fees.get(i);
+        data[i][0] = fee.getFeeId();
+        data[i][1] = fee.getFeeType();
+        data[i][2] = fee.getAmount();
+        data[i][3] = fee.getPaidAmount();
+        data[i][4] = fee.getDueDate();
+        data[i][5] = fee.getPaymentDate() != null ? fee.getPaymentDate() : "N/A";
+        data[i][6] = fee.getStatus();
+        data[i][7] = "Pay";
     }
+
+    JTable table = new JTable(data, columnNames) {
+        // Override to add color highlighting for overdue fees
+        @Override
+        public Component prepareRenderer(TableCellRenderer renderer, int row, int column) {
+            Component c = super.prepareRenderer(renderer, row, column);
+            
+            // Get status from column 6 (Status column)
+            String status = (String) getValueAt(row, 6);
+            
+            if ("Overdue".equals(status)) {
+                c.setForeground(Color.RED);
+                c.setFont(c.getFont().deriveFont(Font.BOLD));
+            } else if ("Paid".equals(status)) {
+                c.setForeground(new Color(0, 150, 0)); // Green
+            } else if ("Pending".equals(status)) {
+                c.setForeground(Color.ORANGE.darker());
+            }
+            
+            return c;
+        }
+    };
+    
+    table.setFont(new Font("Arial", Font.PLAIN, 13));
+    table.setRowHeight(30);
+    table.getTableHeader().setFont(new Font("Arial", Font.BOLD, 13));
+    
+    // Center align table headers
+    ((javax.swing.table.DefaultTableCellRenderer) table.getTableHeader().getDefaultRenderer())
+            .setHorizontalAlignment(SwingConstants.CENTER);
+
+    // Center align table data
+    javax.swing.table.DefaultTableCellRenderer centerRenderer = new javax.swing.table.DefaultTableCellRenderer();
+    centerRenderer.setHorizontalAlignment(SwingConstants.CENTER);
+    for (int i = 0; i < table.getColumnCount(); i++) {
+        table.getColumnModel().getColumn(i).setCellRenderer(centerRenderer);
+    }
+
+    // Add button click handler for Pay button
+    table.addMouseListener(new MouseAdapter() {
+        public void mouseClicked(MouseEvent e) {
+            int row = table.rowAtPoint(e.getPoint());
+            int col = table.columnAtPoint(e.getPoint());
+
+            if (col == 7 && row >= 0) { // Pay button column
+                handleFeePayment(fees.get(row));
+            }
+        }
+    });
+
+    JScrollPane scrollPane = new JScrollPane(table);
+    feePanel.add(scrollPane, BorderLayout.CENTER);
+
+    contentPanel.add(feePanel);
+}
 
     private void handleFeePayment(Fee fee) {
         if (fee.isPaid()) {
@@ -719,4 +840,5 @@ public class StudentDashboard extends JFrame {
             new LoginFrame().setVisible(true);
         }
     }
+
 }
